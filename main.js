@@ -27,7 +27,19 @@ let connectionStatus = "disconnected"
 let isQuitting = false
 let resolvedHostCache = {}; // CACHE PARA ARMAZENAR IPs RESOLVIDOS
 let isEditMode = false; // Flag para pausar disparos de atalhos de hardware em Modo Edição
+let isWindowFocused = false; // Estado real de foco da janela principal
 let lowLevelKeyboardListener = null; // Listener de baixo nível no Linux/SteamOS (X11KeyServer)
+let isGlobalListenerActive = false; // Indica se há captura global de F1-F12 ativa
+let listenerEpoch = 0; // Evita race condition se stop ocorrer durante start assíncrono
+let reconnectTimer = null; // Timer de reconexão silenciosa em background
+let reconnectAttempts = 0;
+
+const RECONNECT_INTERVAL_MS = 3000;
+const RECONNECT_MAX_ATTEMPTS = 10; // ~30s antes de desistir e marcar como desconectado
+const FUNCTION_KEYS = [
+    "F1", "F2", "F3", "F4", "F5", "F6",
+    "F7", "F8", "F9", "F10", "F11", "F12",
+];
 
 // IPC para retornar SO atual para a interface (renderer)
 ipcMain.handle("get-os", () => (isWindows ? "windows" : isLinux ? "linux" : "outro"));
@@ -153,9 +165,13 @@ async function testConnection(hostKey) {
 async function changeScene(page, scene) {
     if (!config || !currentHost || !config.hosts[currentHost]) return
 
-    const host = config.hosts[currentHost]
+    const targetHost = currentHost
+    const host = config.hosts[targetHost]
     const ipAddress = await resolveHostAddress(host.address);
-    if (!ipAddress) return;
+    if (!ipAddress) {
+        scheduleReconnect(targetHost);
+        return;
+    }
 
     const options = {
         hostname: ipAddress,
@@ -165,16 +181,89 @@ async function changeScene(page, scene) {
         timeout: 2000,
     }
 
-    const req = http.request(options, (res) => updateConnectionStatus("connected"))
+    const req = http.request(options, () => {
+        if (currentHost === targetHost) {
+            clearReconnectLoop()
+            if (connectionStatus !== "connected") {
+                updateConnectionStatus("connected")
+            }
+        }
+    })
     
     req.on("error", (err) => {
-        updateConnectionStatus("error");
+        console.warn(`[scene] Falha HTTP (${err.code || err.message}) em ${targetHost}; tentando reconectar em background.`);
+        scheduleReconnect(targetHost);
     })
     req.on("timeout", () => { 
         req.destroy(); 
-        updateConnectionStatus("timeout"); 
+        console.warn(`[scene] Timeout HTTP em ${targetHost}; tentando reconectar em background.`);
+        scheduleReconnect(targetHost);
     })
     req.end()
+}
+
+// Cancela loop de reconexão silenciosa
+function clearReconnectLoop() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+    }
+    reconnectAttempts = 0
+}
+
+// Tenta reconectar em background por um período antes de desistir e desconectar
+function scheduleReconnect(hostKey) {
+    if (reconnectTimer || !hostKey || currentHost !== hostKey) return
+
+    const attempt = async () => {
+        reconnectTimer = null
+        if (currentHost !== hostKey) {
+            clearReconnectLoop()
+            return
+        }
+
+        reconnectAttempts += 1
+        console.log(`[reconnect] Tentativa ${reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS} para ${hostKey}...`)
+        const ok = await testConnection(hostKey)
+
+        if (currentHost !== hostKey) {
+            clearReconnectLoop()
+            return
+        }
+
+        if (ok) {
+            console.log(`[reconnect] Reconectado a ${hostKey} na tentativa ${reconnectAttempts}.`)
+            clearReconnectLoop()
+            if (connectionStatus !== "connected") {
+                updateConnectionStatus("connected")
+            }
+            return
+        }
+
+        if (reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
+            console.warn(`[reconnect] Desistindo após ${reconnectAttempts} tentativas em ${hostKey}. Marcando como desconectado.`)
+            clearReconnectLoop()
+            currentHost = null
+            stopGlobalKeyboardListener()
+            updateConnectionStatus("disconnected")
+            return
+        }
+
+        reconnectTimer = setTimeout(attempt, RECONNECT_INTERVAL_MS)
+    }
+
+    reconnectTimer = setTimeout(attempt, RECONNECT_INTERVAL_MS)
+}
+
+// Atualiza foco real da janela principal e notifica o renderer
+function setWindowFocus(focused, reason) {
+    const next = !!focused
+    if (isWindowFocused === next) return
+    isWindowFocused = next
+    console.log(`[focus] ${isWindowFocused ? "GAINED" : "LOST"} (${reason})`)
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("window-focus-change", { focused: isWindowFocused })
+    }
 }
 
 // Atualiza status e envia para o frontend
@@ -186,72 +275,79 @@ function updateConnectionStatus(status) {
             status: connectionStatus,
             host: currentHost,
             hostName: hostName,
-            config: config 
+            config: config,
+            globalListenerActive: isGlobalListenerActive,
         })
     }
     updateTrayMenu()
 }
 
-// Listener Global de Teclado (F1-F12)
-// Suporta tanto o globalShortcut do Electron quanto o listener de baixo nível (X11KeyServer)
-function registerGlobalKeyboardListener() {
-    // Garante que atalhos anteriores sejam limpos antes de registrar novamente
-    stopGlobalKeyboardListener();
+// Registra apenas F1-F12 via Electron globalShortcut (fonte única no Windows ou fallback no Linux)
+function registerGlobalShortcutsFKeys() {
+    FUNCTION_KEYS.forEach((key) => {
+        globalShortcut.register(key, () => {
+            handleTriggerFKey(key);
+        });
+    });
+    isGlobalListenerActive = true;
+}
 
-    // 1. Teclas de função (F1-F12) via Electron globalShortcut
-    const functionKeys = [
-        'F1', 'F2', 'F3', 'F4', 'F5', 'F6',
-        'F7', 'F8', 'F9', 'F10', 'F11', 'F12'
-    ];
+// Listener Global de Teclado (F1-F12) com fonte única autoritativa:
+// - Linux/SteamOS: prefere X11KeyServer (funciona em background no Game Mode) e cai para globalShortcut se falhar
+// - Windows: usa apenas globalShortcut
+async function registerGlobalKeyboardListener() {
+    stopGlobalKeyboardListener();
+    const myEpoch = ++listenerEpoch;
 
     try {
-        functionKeys.forEach(key => {
-            globalShortcut.register(key, () => {
-                handleTriggerFKey(key);
-            });
+        globalShortcut.register("CommandOrControl+R", () => {
+            console.log("Atalho de sistema CommandOrControl+R bloqueado.");
         });
-
-        // Bloqueia atalhos comuns
-        const shortcutsToBlock = ['CommandOrControl+R'];
-        shortcutsToBlock.forEach(key => {
-             globalShortcut.register(key, () => {
-                console.log(`Atalho de sistema ${key} bloqueado.`);
-            });
-        });
-
     } catch (error) {
-        console.error("❌ Erro ao registrar globalShortcut:", error.message);
+        console.error("❌ Erro ao bloquear CommandOrControl+R:", error.message);
     }
 
-    // 2. Listener de baixo nível (Linux / X11 / SteamOS Gaming Mode em background)
-    try {
-        if (!lowLevelKeyboardListener) {
-            lowLevelKeyboardListener = new GlobalKeyboardListener({
-                windows: {
-                    onError: (errorCode) => console.error("Keyboard Error:", errorCode),
-                    onInfo: (info) => console.info("Keyboard Info:", info)
-                }
-            });
-
-            lowLevelKeyboardListener.addListener((e, down) => {
-                if (e.state === 'DOWN') {
-                    const match = e.name && e.name.match(/^F(1[0-2]|[1-9])$/);
-                    if (match) {
-                        const key = e.name;
-                        handleTriggerFKey(key);
-                    }
+    if (isLinux) {
+        try {
+            const listener = new GlobalKeyboardListener();
+            await listener.addListener((e) => {
+                if (e.state === "DOWN" && e.name && /^F(1[0-2]|[1-9])$/.test(e.name)) {
+                    handleTriggerFKey(e.name);
                 }
                 return false;
             });
-            console.log("⌨️ Listener de baixo nível (X11) iniciado para captura em background.");
+
+            if (myEpoch !== listenerEpoch || isEditMode || !currentHost) {
+                try { listener.kill(); } catch (e) {}
+                return;
+            }
+
+            lowLevelKeyboardListener = listener;
+            isGlobalListenerActive = true;
+            console.log("⌨️ Listener de baixo nível (X11) ativo como fonte única.");
+            updateConnectionStatus(connectionStatus);
+            return;
+        } catch (llError) {
+            console.warn("⚠️ X11KeyServer indisponível; usando fallback globalShortcut:", llError.message);
         }
-    } catch (llError) {
-        console.warn("⚠️ Aviso ao iniciar lowLevelKeyboardListener:", llError.message);
+    }
+
+    if (myEpoch !== listenerEpoch || isEditMode || !currentHost) return;
+
+    try {
+        registerGlobalShortcutsFKeys();
+        console.log("⌨️ Atalhos globais (Electron globalShortcut) ativos como fonte única.");
+        updateConnectionStatus(connectionStatus);
+    } catch (error) {
+        console.error("❌ Erro ao registrar globalShortcut:", error.message);
+        isGlobalListenerActive = false;
+        updateConnectionStatus(connectionStatus);
     }
 }
 
 // Handler unificado de disparo de cena
 function handleTriggerFKey(key) {
+    if (isEditMode) return;
     if (currentHost && config && config.keyMappings[currentHost]) {
         const keyMap = config.keyMappings[currentHost];
         const mapping = keyMap[key];
@@ -262,13 +358,16 @@ function handleTriggerFKey(key) {
             if (mapping.command) {
                 runCommand(mapping.command); // Comando Opcional
             }
-            console.log(`🎮 Tecla ${key} disparada com sucesso no Lumikit (${currentHost}).`);
+            console.log(`🎮 Tecla ${key} disparada no Lumikit (${currentHost}).`);
         }
     }
 }
 
 // Desregistra todos os atalhos
 function stopGlobalKeyboardListener() {
+    listenerEpoch += 1;
+    isGlobalListenerActive = false;
+
     try {
         globalShortcut.unregisterAll();
     } catch (e) {}
@@ -276,8 +375,8 @@ function stopGlobalKeyboardListener() {
     if (lowLevelKeyboardListener) {
         try {
             lowLevelKeyboardListener.kill();
-            lowLevelKeyboardListener = null;
         } catch (e) {}
+        lowLevelKeyboardListener = null;
     }
     console.log("Atalhos globais desregistrados.");
 }
@@ -315,6 +414,13 @@ function createMainWindow() {
     mainWindow.loadFile("index.html")
     mainWindow.setMenuBarVisibility(false)
 
+    mainWindow.on("focus", () => setWindowFocus(true, "focus"))
+    mainWindow.on("blur", () => setWindowFocus(false, "blur"))
+    mainWindow.on("hide", () => setWindowFocus(false, "hide"))
+    mainWindow.on("minimize", () => setWindowFocus(false, "minimize"))
+    mainWindow.on("show", () => setWindowFocus(mainWindow.isFocused(), "show"))
+    mainWindow.on("restore", () => setWindowFocus(mainWindow.isFocused(), "restore"))
+
     mainWindow.on("close", (event) => {
         // Mantém a lógica de esconder, não fechar
         if (!isQuitting) {
@@ -325,6 +431,7 @@ function createMainWindow() {
     
     // ✅ ADIÇÃO: Força a janela a aparecer (Segurança)
     mainWindow.show();
+    isWindowFocused = mainWindow.isFocused();
 }
 
 // Cria Tray
@@ -368,7 +475,7 @@ function updateTrayMenu() {
         { type: "separator" },
         { label: `Conectar ${config.hosts.favela.name}`, click: () => connectToHost("favela") },
         { label: `Conectar ${config.hosts.maria.name}`, click: () => connectToHost("maria") },
-        { label: "Desconectar", enabled: currentHost !== null, click: () => { currentHost = null; updateConnectionStatus("disconnected"); stopGlobalKeyboardListener(); } },
+        { label: "Desconectar", enabled: currentHost !== null, click: () => { clearReconnectLoop(); currentHost = null; stopGlobalKeyboardListener(); updateConnectionStatus("disconnected"); } },
         { type: "separator" },
         { label: "Sair", click: () => { isQuitting = true; stopGlobalKeyboardListener(); app.quit(); } },
     ]);
@@ -380,9 +487,11 @@ function updateTrayMenu() {
 
 // Conecta a um host
 async function connectToHost(hostKey) {
+    clearReconnectLoop();
+
     if (!config) {
         updateConnectionStatus("error");
-        return { success: false, status: "error", host: null };
+        return { success: false, status: "error", host: currentHost, globalListenerActive: isGlobalListenerActive };
     }
 
     updateConnectionStatus("connecting")
@@ -392,11 +501,11 @@ async function connectToHost(hostKey) {
         currentHost = hostKey
         isEditMode = false; // Ao conectar com sucesso no Live, desativa o edit mode
         updateConnectionStatus("connected")
-        registerGlobalKeyboardListener()
+        await registerGlobalKeyboardListener()
     } else {
         updateConnectionStatus("error")
     }
-    return { success: success, status: connectionStatus, host: currentHost };
+    return { success: success, status: connectionStatus, host: currentHost, globalListenerActive: isGlobalListenerActive };
 }
 
 // ===================================
@@ -411,15 +520,18 @@ ipcMain.handle("save-config", async (event, newConfig) => {
 });
 ipcMain.handle("connect-host", async (event, hostKey) => await connectToHost(hostKey));
 ipcMain.handle("disconnect-host", async () => {
+    clearReconnectLoop()
     currentHost = null
     stopGlobalKeyboardListener() 
     updateConnectionStatus("disconnected")
     return { success: true }
 });
+ipcMain.handle("get-window-focus", () => isWindowFocused);
 ipcMain.handle("get-status", async () => ({
     currentHost,
     connectionStatus,
     hostName: currentHost && config && config.hosts[currentHost] ? config.hosts[currentHost].name : null,
+    globalListenerActive: isGlobalListenerActive,
 }));
 ipcMain.handle("test-connection", async (event, hostKey) => await testConnection(hostKey));
 
@@ -452,20 +564,20 @@ ipcMain.handle("run-command", async (event, command) => {
     });
 });
 
-ipcMain.handle("set-edit-mode", (event, editMode) => {
-    isEditMode = !!editMode;
-    console.log(`Modo de Edição alterado para: ${isEditMode}`);
+ipcMain.handle("set-edit-mode", async (event, editMode) => {
+    const nextEditMode = !!editMode;
+    const changed = nextEditMode !== isEditMode;
+    isEditMode = nextEditMode;
+    console.log(`[mode] isEditMode=${isEditMode}`);
     if (isEditMode) {
         // Ao entrar em modo de edição, libera as teclas F1-F12 do atalho global do SO
         // para que a janela do Chromium receba os eventos keydown para navegação D-Pad
         stopGlobalKeyboardListener();
-    } else {
-        // Ao voltar para o Live Mode, reativa os atalhos globais para disparos DMX
-        if (currentHost && connectionStatus === "connected") {
-            registerGlobalKeyboardListener();
-        }
+    } else if (currentHost && connectionStatus === "connected" && (changed || !isGlobalListenerActive)) {
+        // Ao voltar para o Live Mode, reativa os atalhos globais se ainda não estiverem ativos
+        await registerGlobalKeyboardListener();
     }
-    return { success: true, isEditMode };
+    return { success: true, isEditMode, globalListenerActive: isGlobalListenerActive };
 });
 
 // Inicialização
@@ -483,12 +595,14 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
     isQuitting = true
+    clearReconnectLoop()
     stopGlobalKeyboardListener() 
     if (tray) tray.destroy()
 })
 
 app.on("will-quit", (event) => {
     if (!isQuitting) event.preventDefault()
+    clearReconnectLoop()
     stopGlobalKeyboardListener() 
 })
 

@@ -17,6 +17,7 @@ const electronAPI = {
     getOS: () => ipcRenderer.invoke('get-os'),
     testConnection: (hostKey) => ipcRenderer.invoke('test-connection', hostKey),
     setEditMode: (editMode) => ipcRenderer.invoke('set-edit-mode', editMode),
+    getWindowFocus: () => ipcRenderer.invoke('get-window-focus'),
 };
 
 // ============================================================
@@ -44,10 +45,51 @@ let modalActiveRow = 'page'; // 'page' | 'scene' | 'command'
 let hostModalActiveField = 'name'; // 'name' | 'ip' | 'port' | 'test' | 'confirm' | 'cancel'
 let toastTimeout = null;
 
-// Gamepad polling state
+// Gamepad polling & focus gating state
 let gamepadLoopId = null;
 let lastButtonStates = {};
 let lastAxesTime = 0;
+let isWindowFocused = document.hasFocus();
+let focusGraceUntil = 0;
+let globalListenerActive = false;
+
+const FOCUS_GRACE_MS = 250; // Evita que o 'A' usado para focar o app no SteamOS acione a UI
+
+// ============================================================
+// 📌 Focus Gate & Gamepad Snapshot Helpers
+// ============================================================
+function getActiveGamepad() {
+    const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
+    return gamepads[0] || gamepads[1] || gamepads[2] || gamepads[3] || null;
+}
+
+function syncGamepadButtonStates(gp) {
+    if (!gp || !gp.buttons) return;
+    for (let i = 0; i < gp.buttons.length; i++) {
+        lastButtonStates[i] = !!(gp.buttons[i] && gp.buttons[i].pressed);
+    }
+}
+
+function canProcessUiInput() {
+    return isWindowFocused && document.hasFocus() && Date.now() >= focusGraceUntil;
+}
+
+function applyWindowFocus(focused, source) {
+    const next = !!focused;
+    const wasFocused = isWindowFocused;
+    isWindowFocused = next;
+
+    if (next !== wasFocused) {
+        console.log(`[focus-ui] focused=${next} (${source})`);
+    }
+
+    if (next && !wasFocused) {
+        focusGraceUntil = Date.now() + FOCUS_GRACE_MS;
+    }
+
+    // Sincroniza estado atual dos botões em transições de foco para evitar cliques fantasmas
+    syncGamepadButtonStates(getActiveGamepad());
+}
 
 // ============================================================
 // 📌 DOM Initialization
@@ -59,18 +101,31 @@ document.addEventListener('DOMContentLoaded', async () => {
         console.warn('Não foi possível obter OS via IPC:', e);
     }
     await loadInitialData();
+    try {
+        const focused = await electronAPI.getWindowFocus();
+        applyWindowFocus(focused, 'init');
+    } catch (e) {
+        console.warn('Não foi possível obter foco inicial via IPC:', e);
+    }
     setupEventListeners();
     setupGamepadLoop();
     setScreen('home');
 });
 
 // ============================================================
-// 📌 IPC Status Updates Listener
+// 📌 IPC Status & Focus Updates Listeners
 // ============================================================
+ipcRenderer.on('window-focus-change', (event, data) => {
+    applyWindowFocus(data && data.focused, 'main');
+});
+
 ipcRenderer.on('connection-status-update', (event, data) => {
     if (data.config) currentConfig = data.config;
     connectionStatus = data.status || 'disconnected';
     currentHost = data.host || null;
+    if (typeof data.globalListenerActive === 'boolean') {
+        globalListenerActive = data.globalListenerActive;
+    }
     updateTopBar();
     updateHomeHosts();
     updateFooterHints();
@@ -92,6 +147,7 @@ async function loadInitialData() {
         if (statusData) {
             currentHost = statusData.currentHost || Object.keys(currentConfig.hosts)[0] || 'favela';
             connectionStatus = statusData.connectionStatus || 'disconnected';
+            globalListenerActive = !!statusData.globalListenerActive;
         }
     } catch (err) {
         console.error('Erro ao carregar dados iniciais:', err);
@@ -127,9 +183,14 @@ function ensureKeyMappingsStructure() {
 // 📌 Screen Management & Edit Mode Synchronizer
 // ============================================================
 function setScreen(newScreen) {
+    const prevScreen = currentScreen;
     currentScreen = newScreen;
     // O modo de edição do ponto de vista do OS é: telas de edição OU tela home enquanto desconectado
     const isEditMode = (newScreen !== 'home') || (connectionStatus !== 'connected');
+
+    if (prevScreen !== newScreen) {
+        console.log(`[screen] ${prevScreen} -> ${newScreen} (editMode=${isEditMode})`);
+    }
 
     // Inform main process to mute OS-level global shortcuts from firing DMX
     try {
@@ -622,25 +683,23 @@ async function handleHostConnectionToggle(targetHostKey) {
     }
 
     connectionStatus = 'connecting';
-    currentHost = hostToConnect;
     updateTopBar();
     updateHomeHosts();
     updateFooterHints();
     showToast(`Conectando a ${hostName}...`, 'info');
 
     const result = await electronAPI.connectHost(hostToConnect);
+    if (result && typeof result.globalListenerActive === 'boolean') {
+        globalListenerActive = result.globalListenerActive;
+    }
+
     if (result && result.success) {
-        currentHost = hostToConnect;
+        currentHost = result.host || hostToConnect;
         connectionStatus = 'connected';
-        // Sincroniza o modo de operação Live (desativa edit mode para ativar envio de teclas)
-        try {
-            await electronAPI.setEditMode(false);
-        } catch (e) {
-            console.warn('Erro ao sincronizar edit mode após conectar:', e);
-        }
         showToast(`Conectado a ${hostName}!`, 'info');
     } else {
-        connectionStatus = 'error';
+        currentHost = result && 'host' in result ? result.host : currentHost;
+        connectionStatus = (result && result.status) || 'error';
         showToast(`Falha ao conectar com ${hostName}.`, 'error');
     }
     updateTopBar();
@@ -904,14 +963,18 @@ function setupEventListeners() {
     if (btnConfirmCard) btnConfirmCard.addEventListener('click', confirmCardModal);
     if (btnCancelCard) btnCancelCard.addEventListener('click', cancelCardModal);
 
-    // 7. Global Keyboard Navigation Engine
+    // 7. Global Keyboard Navigation Engine & Window Focus Sync
     window.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('focus', () => applyWindowFocus(true, 'window'));
+    window.addEventListener('blur', () => applyWindowFocus(false, 'window'));
 }
 
 // ============================================================
 // 📌 Keyboard & Steam Input D-Pad Navigation Engine
 // ============================================================
 function handleGlobalKeydown(e) {
+    if (!canProcessUiInput()) return;
+
     const key = e.key;
     const code = e.code;
     const isEditMode = (currentScreen !== 'home');
@@ -934,15 +997,13 @@ function handleGlobalKeydown(e) {
         const isConnected = (connectionStatus === 'connected');
 
         if (isConnected) {
-            // Quando conectado: F1-F12 disparam cenas live via REST
+            // Quando conectado: só dispara via keydown se não houver listener global ativo (evita duplicação)
             const fKeyMatch = key.match(/^F([1-9]|1[0-2])$/);
             if (fKeyMatch) {
                 e.preventDefault();
-                electronAPI.simulateFKey(key);
-                const mapping = currentConfig.keyMappings[currentHost] && currentConfig.keyMappings[currentHost][key];
-                const pDisp = mapping ? mapping.page + 1 : 1;
-                const sDisp = mapping ? mapping.scene + 1 : 1;
-                showToast(`${key} disparado -> Pág ${pDisp}, Cena ${sDisp}`, 'info');
+                if (!globalListenerActive) {
+                    electronAPI.simulateFKey(key);
+                }
                 return;
             }
 
@@ -1272,8 +1333,7 @@ function adjustCardDirectly(cardIdx, field, delta) {
 // ============================================================
 function setupGamepadLoop() {
     function pollGamepad() {
-        const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
-        const gp = gamepads[0] || gamepads[1] || gamepads[2] || gamepads[3];
+        const gp = getActiveGamepad();
 
         if (gp) {
             handleGamepadInput(gp);
@@ -1282,19 +1342,27 @@ function setupGamepadLoop() {
         gamepadLoopId = requestAnimationFrame(pollGamepad);
     }
 
-    window.addEventListener('gamepadconnected', () => {
+    window.addEventListener('gamepadconnected', (e) => {
         console.log('Gamepad conectado no Steam Deck.');
+        if (!canProcessUiInput() && e && e.gamepad) {
+            syncGamepadButtonStates(e.gamepad);
+        }
     });
 
     gamepadLoopId = requestAnimationFrame(pollGamepad);
 }
 
 function handleGamepadInput(gp) {
+    if (!canProcessUiInput()) {
+        syncGamepadButtonStates(gp);
+        return;
+    }
+
     const buttons = gp.buttons;
     const now = Date.now();
 
     function wasPressed(btnIndex) {
-        const isDown = buttons[btnIndex] && buttons[btnIndex].pressed;
+        const isDown = !!(buttons[btnIndex] && buttons[btnIndex].pressed);
         const wasDown = !!lastButtonStates[btnIndex];
         lastButtonStates[btnIndex] = isDown;
         return isDown && !wasDown;
@@ -1308,8 +1376,12 @@ function handleGamepadInput(gp) {
     const btnB = wasPressed(1);
     const btnX = wasPressed(2);
     const btnY = wasPressed(3);
-    const btnL = wasPressed(4) || wasPressed(6);
-    const btnR = wasPressed(5) || wasPressed(7);
+    const l1 = wasPressed(4);
+    const l2 = wasPressed(6);
+    const r1 = wasPressed(5);
+    const r2 = wasPressed(7);
+    const btnL = l1 || l2;
+    const btnR = r1 || r2;
     const dpadUp = wasPressed(12);
     const dpadDown = wasPressed(13);
     const dpadLeft = wasPressed(14);
