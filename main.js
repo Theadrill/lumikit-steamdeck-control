@@ -36,10 +36,12 @@ let reconnectAttempts = 0;
 
 const RECONNECT_INTERVAL_MS = 3000;
 const RECONNECT_MAX_ATTEMPTS = 10; // ~30s antes de desistir e marcar como desconectado
+const FKEY_DEDUP_MS = 60; // Evita disparo duplo quando globalShortcut e X11KeyServer capturam o mesmo evento
 const FUNCTION_KEYS = [
     "F1", "F2", "F3", "F4", "F5", "F6",
     "F7", "F8", "F9", "F10", "F11", "F12",
 ];
+let lastFKeyTriggerAt = {};
 
 // IPC para retornar SO atual para a interface (renderer)
 ipcMain.handle("get-os", () => (isWindows ? "windows" : isLinux ? "linux" : "outro"));
@@ -282,29 +284,33 @@ function updateConnectionStatus(status) {
     updateTrayMenu()
 }
 
-// Registra apenas F1-F12 via Electron globalShortcut (fonte única no Windows ou fallback no Linux)
+// Registra F1-F12 via Electron globalShortcut (faz XGrabKey para interceptar e não vazar para outros apps)
 function registerGlobalShortcutsFKeys() {
     FUNCTION_KEYS.forEach((key) => {
         globalShortcut.register(key, () => {
-            handleTriggerFKey(key);
+            handleTriggerFKey(key, "globalShortcut");
         });
     });
     isGlobalListenerActive = true;
 }
 
-// Listener Global de Teclado (F1-F12) com fonte única autoritativa:
-// - Linux/SteamOS: prefere X11KeyServer (funciona em background no Game Mode) e cai para globalShortcut se falhar
-// - Windows: usa apenas globalShortcut
+// Listener Global de Teclado (F1-F12):
+// - Sempre registra globalShortcut para interceptar F1-F12 (evita vazar F11/F5/etc. para o app em foco)
+// - No Linux/SteamOS, também inicia X11KeyServer como rede de segurança para captura em background no Game Mode
+// - handleTriggerFKey deduplica eventos simultâneos das duas fontes via janela curta (FKEY_DEDUP_MS)
 async function registerGlobalKeyboardListener() {
     stopGlobalKeyboardListener();
     const myEpoch = ++listenerEpoch;
 
     try {
+        registerGlobalShortcutsFKeys();
         globalShortcut.register("CommandOrControl+R", () => {
             console.log("Atalho de sistema CommandOrControl+R bloqueado.");
         });
+        console.log("⌨️ Atalhos globais (Electron globalShortcut) registrados para interceptar F1-F12.");
     } catch (error) {
-        console.error("❌ Erro ao bloquear CommandOrControl+R:", error.message);
+        console.error("❌ Erro ao registrar globalShortcut:", error.message);
+        isGlobalListenerActive = false;
     }
 
     if (isLinux) {
@@ -312,7 +318,7 @@ async function registerGlobalKeyboardListener() {
             const listener = new GlobalKeyboardListener();
             await listener.addListener((e) => {
                 if (e.state === "DOWN" && e.name && /^F(1[0-2]|[1-9])$/.test(e.name)) {
-                    handleTriggerFKey(e.name);
+                    handleTriggerFKey(e.name, "x11");
                 }
                 return false;
             });
@@ -324,30 +330,25 @@ async function registerGlobalKeyboardListener() {
 
             lowLevelKeyboardListener = listener;
             isGlobalListenerActive = true;
-            console.log("⌨️ Listener de baixo nível (X11) ativo como fonte única.");
-            updateConnectionStatus(connectionStatus);
-            return;
+            console.log("⌨️ Listener de baixo nível (X11) ativo junto ao globalShortcut (com deduplicação).");
         } catch (llError) {
-            console.warn("⚠️ X11KeyServer indisponível; usando fallback globalShortcut:", llError.message);
+            console.warn("⚠️ X11KeyServer indisponível; mantendo apenas globalShortcut:", llError.message);
         }
     }
 
     if (myEpoch !== listenerEpoch || isEditMode || !currentHost) return;
-
-    try {
-        registerGlobalShortcutsFKeys();
-        console.log("⌨️ Atalhos globais (Electron globalShortcut) ativos como fonte única.");
-        updateConnectionStatus(connectionStatus);
-    } catch (error) {
-        console.error("❌ Erro ao registrar globalShortcut:", error.message);
-        isGlobalListenerActive = false;
-        updateConnectionStatus(connectionStatus);
-    }
+    updateConnectionStatus(connectionStatus);
 }
 
-// Handler unificado de disparo de cena
-function handleTriggerFKey(key) {
+// Handler unificado de disparo de cena (com deduplicação por tecla)
+function handleTriggerFKey(key, source = "unknown") {
     if (isEditMode) return;
+    const now = Date.now();
+    if (lastFKeyTriggerAt[key] && now - lastFKeyTriggerAt[key] < FKEY_DEDUP_MS) {
+        return;
+    }
+    lastFKeyTriggerAt[key] = now;
+
     if (currentHost && config && config.keyMappings[currentHost]) {
         const keyMap = config.keyMappings[currentHost];
         const mapping = keyMap[key];
@@ -358,7 +359,7 @@ function handleTriggerFKey(key) {
             if (mapping.command) {
                 runCommand(mapping.command); // Comando Opcional
             }
-            console.log(`🎮 Tecla ${key} disparada no Lumikit (${currentHost}).`);
+            console.log(`🎮 Tecla ${key} disparada no Lumikit (${currentHost}) via ${source}.`);
         }
     }
 }
@@ -367,6 +368,7 @@ function handleTriggerFKey(key) {
 function stopGlobalKeyboardListener() {
     listenerEpoch += 1;
     isGlobalListenerActive = false;
+    lastFKeyTriggerAt = {};
 
     try {
         globalShortcut.unregisterAll();
